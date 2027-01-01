@@ -31,6 +31,7 @@ const KEYS = new Set([
   ...Array.from({ length: 12 }, (_, index) => `f${index + 1}`),
 ])
 const WRITE_ACTIONS = new Set(['click', 'type', 'key', 'scroll'])
+const DISARMED = 'Computer use is turned off. Ask the user to open the Computer sidebar page and turn it back on. Do not retry until they do.'
 
 export const name = NS
 export const inject = ['webServer', 'tools']
@@ -90,7 +91,8 @@ function sessionEnded(message) {
  * @param {unknown} value
  */
 function integer(value) {
-  const number = typeof value === 'number' ? value : Number(String(value ?? '').trim())
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined
+  const number = Number(value)
   if (!Number.isSafeInteger(number) || number < 0) return undefined
   return number
 }
@@ -187,6 +189,8 @@ function createRuntime() {
   /** @type {import('node:child_process').ChildProcess | undefined} */
   let child
   let armed = true
+  let armEpoch = 0
+  let daemonEpoch = 0
   let provider = ''
   let providerError = ''
   let lastError = ''
@@ -207,7 +211,7 @@ function createRuntime() {
     return plain({
       ok: true,
       armed,
-      daemon: reachable || Boolean(child && child.exitCode == null && !child.killed),
+      daemon: reachable,
       driver: resolveDriver(),
       driverFound: Boolean(resolveDriver()),
       pipe: PIPE,
@@ -260,11 +264,23 @@ function createRuntime() {
           reject(new Error(message))
           return
         }
+        let result
         try {
-          resolve(JSON.parse(text))
+          result = JSON.parse(text)
         } catch {
           reject(new Error(clean(text, 400)))
+          return
         }
+        if (!result || typeof result !== 'object' || Array.isArray(result)) {
+          reject(new Error(`${tool} returned an invalid result`))
+          return
+        }
+        if (code !== 0 || result.isError === true) {
+          const message = result.error?.message ?? result.message ?? result.error ?? result.content?.[0]?.text
+          reject(new Error(clean(message, 400) || clean(stderr, 400) || `${tool} failed (exit ${code})`))
+          return
+        }
+        resolve(result)
       })
     })
   }
@@ -278,13 +294,15 @@ function createRuntime() {
    */
   function revive() {
     if (!reviving) {
+      const epoch = daemonEpoch
       reviving = invoke('start_session', { session: SESSION }, 8_000)
         .then(() => {
+          if (epoch !== daemonEpoch) throw new Error('driver stopped')
           lastError = ''
           note('recover', 'session revived', true)
         })
         .finally(() => {
-          reviving = undefined
+          if (epoch === daemonEpoch) reviving = undefined
         })
     }
     return reviving
@@ -294,66 +312,92 @@ function createRuntime() {
    * @param {string} tool
    * @param {Record<string, unknown>} args
    * @param {number} timeoutMs
+   * @param {number} [permission] Switch generation when this request was accepted.
    */
-  async function call(tool, args, timeoutMs = 20_000) {
+  async function call(tool, args, timeoutMs = 20_000, permission) {
+    const epoch = daemonEpoch
+    function dispatch() {
+      if (permission !== undefined && (!armed || permission !== armEpoch)) throw new Error(DISARMED)
+      if (epoch !== daemonEpoch) throw new Error('driver stopped')
+      return invoke(tool, args, timeoutMs)
+    }
+    let result
     try {
-      const result = await invoke(tool, args, timeoutMs)
-      reachable = true
-      return result
+      result = await dispatch()
     } catch (error) {
       const message = reason(error)
-      if (tool === 'start_session' || !sessionEnded(message)) throw error
+      if (epoch !== daemonEpoch || !sessionEnded(message)) throw error
       await revive()
-      const result = await invoke(tool, args, timeoutMs)
-      reachable = true
-      return result
+      result = await dispatch()
     }
+    if (epoch !== daemonEpoch) throw new Error('driver stopped')
+    reachable = true
+    return result
   }
 
   async function ensureDaemon() {
-    if (child && child.exitCode == null && !child.killed) return
     if (starting) return starting
+    if (child && child.exitCode == null && !child.killed && reachable) return
+    const epoch = daemonEpoch
     starting = (async () => {
       try {
         await call('get_screen_size', {}, 4_000)
         return
-      } catch {
-        /* start our own daemon below */
+      } catch (error) {
+        if (epoch !== daemonEpoch || child) throw error
       }
       const exe = resolveDriver()
       if (!exe) throw new Error('cua-driver was not found')
-      child = spawn(exe, ['serve', '--socket', PIPE, '--permission-mode', 'standard'], {
+      const daemon = spawn(exe, ['serve', '--socket', PIPE, '--permission-mode', 'standard'], {
         windowsHide: true,
         stdio: ['ignore', 'ignore', 'pipe'],
       })
-      child.stderr?.setEncoding('utf8')
-      child.stderr?.on('data', chunk => {
+      child = daemon
+      daemon.stderr?.setEncoding('utf8')
+      daemon.stderr?.on('data', chunk => {
         lastError = clean(chunk, 400)
       })
-      child.on('exit', () => {
-        child = undefined
+      let spawnError
+      function detach() {
+        if (child === daemon) {
+          child = undefined
+          reachable = false
+        }
+      }
+      daemon.on('error', error => {
+        spawnError = error
+        lastError = reason(error)
+        detach()
       })
+      daemon.once('exit', detach)
       const deadline = Date.now() + 8_000
       let last
       while (Date.now() < deadline) {
-        if (!child || child.exitCode != null) break
+        if (child !== daemon || daemon.exitCode != null) break
         try {
           await call('get_screen_size', {}, 2_000)
+          if (child !== daemon) break
           lastError = ''
           return
         } catch (error) {
           last = error
+          if (child !== daemon) break
           await new Promise(resolve => setTimeout(resolve, 250))
         }
       }
+      if (spawnError) throw spawnError
       throw last instanceof Error ? last : new Error('cua-driver did not become ready')
     })().finally(() => {
-      starting = undefined
+      if (epoch === daemonEpoch) starting = undefined
     })
     return starting
   }
 
   function stopDaemon() {
+    daemonEpoch++
+    // A restart must not join the stopped generation's probe or recovery.
+    starting = undefined
+    reviving = undefined
     const current = child
     child = undefined
     reachable = false
@@ -384,7 +428,7 @@ function createRuntime() {
     const structured = raw?.structuredContent && typeof raw.structuredContent === 'object' ? raw.structuredContent : raw
     const rows = Array.isArray(structured?.elements) ? structured.elements : []
     return {
-      ok: raw?.isError !== true,
+      ok: true,
       snapshotId: clean(structured?.snapshot_id ?? raw?.snapshot_id, 32),
       elementCount: Number(structured?.total_element_count ?? rows.length) || rows.length,
       truncated: rows.length > ELEMENT_LIMIT,
@@ -397,7 +441,6 @@ function createRuntime() {
       })),
       previewId,
       screenshotPath,
-      error: raw?.isError ? clean(raw.error?.message ?? raw.message ?? raw.error, 240) : undefined,
     }
   }
 
@@ -413,7 +456,6 @@ function createRuntime() {
       // plugin attached to (autostart, another launch) was reported as stopped.
       try {
         await call('get_screen_size', {}, 2_000)
-        reachable = true
       } catch {
         reachable = false
       }
@@ -422,6 +464,7 @@ function createRuntime() {
     if (action === 'arm') {
       if (!source.user) return { ok: false, error: 'only the Computer page can arm computer use' }
       armed = request.armed === true
+      if (!armed) armEpoch++
       note('arm', armed ? 'armed' : 'disarmed', true)
       return status()
     }
@@ -445,34 +488,32 @@ function createRuntime() {
 
     const needsArm = WRITE_ACTIONS.has(action) || (!source.user && action !== 'status')
     if (needsArm && !armed) {
-      return {
-        ok: false,
-        armed: false,
-        error: 'Computer use is turned off. Ask the user to open the Computer sidebar page and turn it back on. Do not retry until they do.',
-      }
+      return { ok: false, armed: false, error: DISARMED }
     }
     if (!['windows', 'observe', 'click', 'type', 'key', 'scroll'].includes(action)) {
       return { ok: false, error: 'action must be status, windows, observe, click, type, key, or scroll' }
     }
 
+    const pid = integer(request.pid)
+    const windowId = integer(request.windowId)
+    if (action !== 'windows' && (pid == null || windowId == null)) return { ok: false, error: 'pid and windowId are required' }
+    const permission = needsArm ? armEpoch : undefined
+    const perform = (tool, args, timeoutMs) => call(tool, args, timeoutMs, permission)
     await ensureDaemon()
     if (action === 'windows') {
-      const raw = await call('list_windows', { on_screen_only: request.onScreenOnly !== false })
+      const raw = await perform('list_windows', { on_screen_only: request.onScreenOnly !== false })
       const windows = windowsOf(raw)
       note('windows', `${windows.length} windows`, true)
       return { ok: true, windows }
     }
 
-    const pid = integer(request.pid)
-    const windowId = integer(request.windowId)
-    if (pid == null || windowId == null) return { ok: false, error: 'pid and windowId are required' }
     const target = { kind: 'window', pid, window_id: windowId }
 
     if (action === 'observe') {
       await mkdir(captureDir, { recursive: true })
       const previewId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       const screenshotPath = path.join(captureDir, `${previewId}.png`)
-      const raw = await call('get_window_state', {
+      const raw = await perform('get_window_state', {
         pid,
         window_id: windowId,
         target,
@@ -490,7 +531,7 @@ function createRuntime() {
         if (file) rm(file, { force: true }).catch(() => undefined)
       }
       const observation = observationOf(raw, previewId, screenshotPath)
-      note('observe', observation.snapshotId || `${observation.elementCount} elements`, observation.ok !== false)
+      note('observe', observation.snapshotId || `${observation.elementCount} elements`, true)
       return observation
     }
 
@@ -514,34 +555,49 @@ function createRuntime() {
         args.y = y
       }
       if (request.button === 'right' || request.button === 'middle') args.button = request.button
-      const raw = await call('click', args)
-      note('click', token || `${args.x},${args.y}`, raw?.isError !== true)
-      return { ok: raw?.isError !== true, effect: raw?.effect, path: raw?.path, verified: raw?.verified, error: raw?.isError ? clean(raw.message ?? raw.error, 240) : undefined }
+      const raw = await perform('click', args)
+      note('click', token || `${args.x},${args.y}`, true)
+      return { ok: true, effect: raw.effect, path: raw.path, verified: raw.verified }
     }
     if (action === 'type') {
       const text = String(request.text ?? '').slice(0, TEXT_LIMIT)
       if (!text) return { ok: false, error: 'text is required' }
-      const raw = await call('type_text', { ...args, text })
-      note('type', `${text.length} characters`, raw?.isError !== true)
-      return { ok: raw?.isError !== true, effect: raw?.effect, path: raw?.path, verified: raw?.verified, error: raw?.isError ? clean(raw.message ?? raw.error, 240) : undefined }
+      const raw = await perform('type_text', { ...args, text })
+      note('type', `${text.length} characters`, true)
+      return { ok: true, effect: raw.effect, path: raw.path, verified: raw.verified }
     }
     if (action === 'key') {
       const key = allowedKey(request.key)
       if (!key) return { ok: false, error: 'key must be a letter, digit, or a named key such as return, tab, or escape' }
-      const raw = await call('press_key', { ...args, key })
-      note('key', key, raw?.isError !== true)
-      return { ok: raw?.isError !== true, effect: raw?.effect, path: raw?.path, error: raw?.isError ? clean(raw.message ?? raw.error, 240) : undefined }
+      const raw = await perform('press_key', { ...args, key })
+      note('key', key, true)
+      return { ok: true, effect: raw.effect, path: raw.path }
     }
     const direction = ['up', 'down', 'left', 'right'].includes(request.direction) ? request.direction : ''
     if (!direction) return { ok: false, error: 'direction must be up, down, left, or right' }
-    const amount = integer(request.amount) ?? 3
-    const raw = await call('scroll', { ...args, direction, amount: Math.min(amount, 20) })
-    note('scroll', `${direction} ${Math.min(amount, 20)}`, raw?.isError !== true)
-    return { ok: raw?.isError !== true, effect: raw?.effect, path: raw?.path, error: raw?.isError ? clean(raw.message ?? raw.error, 240) : undefined }
+    const amount = Math.max(1, Math.min(integer(request.amount) ?? 3, 20))
+    const raw = await perform('scroll', { ...args, direction, amount })
+    note('scroll', `${direction} ${amount}`, true)
+    return { ok: true, effect: raw.effect, path: raw.path }
   }
 
   return {
-    run,
+    async run(request, source) {
+      try {
+        return await run(request, source)
+      } catch (error) {
+        const message = reason(error)
+        if (message === DISARMED) {
+          return {
+            ok: false,
+            armed,
+            error: armed ? 'Request cancelled because the Computer switch changed. Computer use is now on.' : DISARMED,
+          }
+        }
+        note(request.action, 'failed', false)
+        return { ok: false, error: message }
+      }
+    },
     status,
     start: ensureDaemon,
     stop: stopDaemon,

@@ -5,6 +5,11 @@ import { apply } from './index.js'
 
 const DRIVER = fileURLToPath(new URL('./driver/cua-driver.exe', import.meta.url))
 
+if (process.platform !== 'win32') {
+  console.log('skip live check: the CUA driver requires Windows')
+  process.exit(0)
+}
+
 /** @type {any} */
 let tool
 const disposers = []
@@ -54,6 +59,10 @@ const status = await tool.execute({ action: 'status' })
 assertNoUndefined(status)
 assert.equal(status.ok, true)
 console.log('status ok:', JSON.stringify({ armed: status.armed, daemon: status.daemon, driverFound: status.driverFound }))
+if (!status.driverFound) {
+  console.log('skip live check: cua-driver.exe was not found')
+  process.exit(0)
+}
 
 const windows = await tool.execute({ action: 'windows' })
 assertNoUndefined(windows)

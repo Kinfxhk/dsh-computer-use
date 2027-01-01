@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
       zh: {
         nav: '電腦',
         title: '電腦操作',
-        intro: '已經開住。Agent 會自己睇畫面同操作，你唔使先擷取。想停就關閉下面個開關。',
+        intro: '開啟後，Agent 會自己睇畫面同操作，你唔使先擷取。想停就關閉下面個開關。',
         arm: '允許 Agent 操作',
         armOn: '已開啟。Agent 會自己觀察視窗，輸入只會先試背景方式。',
         armOff: '已關閉。Agent 暫時唔可以操作。',
@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
       en: {
         nav: 'Computer',
         title: 'Computer use',
-        intro: 'Already on. The agent looks at the screen and acts itself; you do not capture first. Turn the switch off to stop it.',
+        intro: 'When enabled, the agent observes the screen and acts without a manual capture. Turn the switch off to stop it.',
         arm: 'Let the agent operate',
         armOn: 'On. The agent observes windows itself, and input tries the background path first.',
         armOff: 'Off. The agent cannot operate until you turn this back on.',
@@ -110,12 +110,14 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let stop = false
         async function ready() {
-          await api('/computer-use/api/run', { action: 'daemon', running: true })
-          await api('/computer-use/api/run', { action: 'arm', armed: true })
+          const current = await api('/computer-use/api/state')
+          if (stop) return
+          setState(current)
+          if (!current.armed || !current.driverFound) return
           const listed = await api('/computer-use/api/run', { action: 'windows', onScreenOnly: true })
           if (stop) return
           if (listed.windows) setWindows(listed.windows)
-          await load()
+          if (!current.daemon) await load()
         }
         ready().catch(cause => {
           if (!stop) setError(`${t('failed')}${cause instanceof Error ? cause.message : String(cause)}`)
@@ -170,7 +172,7 @@ window.__ModuleLoader__.load({
               className: armed ? 'cu-switch on' : 'cu-switch',
               role: 'switch',
               'aria-checked': armed,
-              disabled: busy !== '',
+              disabled: !state || busy !== '',
               onClick: () => act({ action: 'arm', armed: !armed }, 'arm'),
             }, h('span', { className: 'cu-knob', 'aria-hidden': true })),
             h('div', null,

@@ -82,7 +82,29 @@ test('switching off during startup blocks pending input', async t => {
   const result = await execute({ action: 'key', key: 'a', pid: 7, windowId: 8 })
   assert.equal(result.ok, false)
   assert.equal(result.armed, false)
+  assert.match(result.error, /turned off/)
   assert.deepEqual(calls.map(call => call.tool), ['get_screen_size'])
+})
+
+test('re-arming cancels stale input without telling the agent the switch is off', async t => {
+  let toggled = false
+  const { execute, post, calls } = fixture(t, async tool => {
+    if (!toggled && tool === 'get_screen_size') {
+      toggled = true
+      await post({ action: 'arm', armed: false })
+      await post({ action: 'arm', armed: true })
+    }
+    return {}
+  })
+  const request = { action: 'key', key: 'a', pid: 7, windowId: 8 }
+  const result = await execute(request)
+  assert.equal(result.ok, false)
+  assert.equal(result.armed, true)
+  assert.match(result.error, /cancelled/i)
+  assert.doesNotMatch(result.error, /is turned off|do not retry/i)
+  assert.deepEqual(calls.map(call => call.tool), ['get_screen_size'])
+  assert.equal((await execute(request)).ok, true)
+  assert.equal(calls.filter(call => call.tool === 'press_key').length, 1)
 })
 
 test('structured session errors trigger recovery but disarming prevents a retry', async t => {
@@ -141,4 +163,50 @@ test('stopping during the initial probe prevents a late daemon launch', async t 
   const result = await post({ action: 'daemon', running: true })
   assert.equal(result.ok, false)
   assert.deepEqual(calls.map(call => call.tool), ['get_screen_size'])
+})
+
+test('restart shares a fresh probe even when the cancelled probe settles later', async t => {
+  const oldProbe = Promise.withResolvers()
+  const newProbe = Promise.withResolvers()
+  let probes = 0
+  const { execute, post, calls } = fixture(t, tool => {
+    if (tool !== 'get_screen_size') return {}
+    return ++probes === 1 ? oldProbe.promise : newProbe.promise
+  })
+  const stale = execute({ action: 'windows' })
+  await post({ action: 'daemon', running: false })
+  const restart = post({ action: 'daemon', running: true })
+  await new Promise(resolve => setImmediate(resolve))
+  oldProbe.resolve({})
+  const stopped = await stale
+  const fresh = execute({ action: 'windows' })
+  newProbe.resolve({})
+  const [started, result] = await Promise.all([restart, fresh])
+  assert.equal(stopped.ok, false)
+  assert.match(stopped.error, /driver stopped/)
+  assert.equal(started.ok, true)
+  assert.equal(result.ok, true)
+  assert.deepEqual(calls.map(call => call.tool), ['get_screen_size', 'get_screen_size', 'list_windows'])
+})
+
+test('a restart can recover its session independently of an old pending revival', async t => {
+  const oldRecovery = Promise.withResolvers()
+  let recoveries = 0
+  const { execute, post, calls } = fixture(t, tool => {
+    if (tool === 'start_session' && ++recoveries === 1) return oldRecovery.promise
+    if (tool === 'get_screen_size' && recoveries < 2) {
+      return { result: { isError: true, message: 'session has ended' } }
+    }
+    return {}
+  })
+  const stale = execute({ action: 'windows' })
+  await new Promise(resolve => setImmediate(resolve))
+  await post({ action: 'daemon', running: false })
+  const fresh = execute({ action: 'windows' })
+  await new Promise(resolve => setImmediate(resolve))
+  oldRecovery.resolve({})
+  assert.equal((await stale).ok, false)
+  assert.equal((await fresh).ok, true)
+  assert.equal(recoveries, 2)
+  assert.equal(calls.filter(call => call.tool === 'list_windows').length, 1)
 })

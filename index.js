@@ -294,13 +294,15 @@ function createRuntime() {
    */
   function revive() {
     if (!reviving) {
+      const epoch = daemonEpoch
       reviving = invoke('start_session', { session: SESSION }, 8_000)
         .then(() => {
+          if (epoch !== daemonEpoch) throw new Error('driver stopped')
           lastError = ''
           note('recover', 'session revived', true)
         })
         .finally(() => {
-          reviving = undefined
+          if (epoch === daemonEpoch) reviving = undefined
         })
     }
     return reviving
@@ -386,13 +388,16 @@ function createRuntime() {
       if (spawnError) throw spawnError
       throw last instanceof Error ? last : new Error('cua-driver did not become ready')
     })().finally(() => {
-      starting = undefined
+      if (epoch === daemonEpoch) starting = undefined
     })
     return starting
   }
 
   function stopDaemon() {
     daemonEpoch++
+    // A restart must not join the stopped generation's probe or recovery.
+    starting = undefined
+    reviving = undefined
     const current = child
     child = undefined
     reachable = false
@@ -582,7 +587,13 @@ function createRuntime() {
         return await run(request, source)
       } catch (error) {
         const message = reason(error)
-        if (message === DISARMED) return { ok: false, armed, error: message }
+        if (message === DISARMED) {
+          return {
+            ok: false,
+            armed,
+            error: armed ? 'Request cancelled because the Computer switch changed. Computer use is now on.' : DISARMED,
+          }
+        }
         note(request.action, 'failed', false)
         return { ok: false, error: message }
       }
